@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.words.json
+*.cut.*
+*.cuts.json
+*.report.txt
+.DS_Store
