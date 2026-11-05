@@ -52,7 +52,9 @@ python -m autocut serve        # http://127.0.0.1:8765, prints a token; also sto
 
 A panel posts a media file path, polls for progress, then imports the generated XML. Localhost only, every
 call except `/health` needs the token, and only whitelisted options are accepted. The endpoint contract is
-in `CLAUDE.md`. **No Premiere panel exists yet**; the service is the finished part.
+in `CLAUDE.md`. The panel is in `premiere-panel/`: run `install.ps1` (Windows) or `install.sh` (Mac), restart Premiere, open
+Window > Extensions > AutoCut. **It has never been loaded in Premiere.** Adobe's CEP panels are reported not to
+load in Premiere 2026 on some setups; if it doesn't appear, a UXP version is the next step.
 
 ## How it avoids clipping words
 

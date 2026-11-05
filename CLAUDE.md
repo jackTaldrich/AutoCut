@@ -56,7 +56,8 @@ The first session was in a sandbox that blocks the Whisper model download, so:
 
 ## Premiere panel: contract and status
 
-No panel exists yet. The service is the part that is done. A panel is a thin client:
+A CEP panel (Window > Extensions) lives in `premiere-panel/` (install.ps1 / install.sh). It is written but has
+never been loaded in Premiere. It is a thin client of the service:
 
 ```
 GET  /health                  -> {"ok": true, "version": "..."}        (no token)

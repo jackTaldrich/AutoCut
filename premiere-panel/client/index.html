@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>AutoCut</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;padding:12px;font:12px/1.4 system-ui,sans-serif;background:#232323;color:#ddd}
+  label{display:block;margin:10px 0 3px;color:#aaa}
+  input,textarea{width:100%;box-sizing:border-box;background:#323232;color:#eee;border:1px solid #4a4a4a;border-radius:3px;padding:5px}
+  textarea{height:54px;resize:vertical}
+  button{margin-top:8px;padding:6px 10px;background:#3d6fd6;color:#fff;border:0;border-radius:3px;cursor:pointer}
+  button.sec{background:#454545}
+  button:disabled{opacity:.5;cursor:default}
+  .row{display:flex;gap:6px}.row>*{flex:1}
+  #bar{height:6px;background:#383838;border-radius:3px;margin-top:10px;overflow:hidden}
+  #fill{height:100%;width:0;background:#3d6fd6;transition:width .3s}
+  #log{margin-top:8px;white-space:pre-wrap;color:#bbb}
+  .err{color:#ff8a80}.warn{color:#ffd180}
+</style></head><body>
+<div id="status">Checking service…</div>
+<label>Token (printed by <code>python -m autocut serve</code>)</label>
+<input id="token" type="password" autocomplete="off">
+<label>Media file</label>
+<input id="path" placeholder="Absolute path, or use the button">
+<button class="sec" id="pick">Use selected clip</button>
+<label>Instruction for Claude (optional; needs ANTHROPIC_API_KEY on the service)</label>
+<textarea id="prompt" placeholder="e.g. drop repeated takes and tangents"></textarea>
+<div class="row">
+  <div><label>Pause over (s)</label><input id="maxp" value="0.6"></div>
+  <div><label>Keep pause (s)</label><input id="keepp" value="0.3"></div>
+</div>
+<button id="go">Cut and import as sequence</button>
+<div id="bar"><div id="fill"></div></div>
+<div id="log"></div>
+<script src="main.js"></script>
+</body></html>
