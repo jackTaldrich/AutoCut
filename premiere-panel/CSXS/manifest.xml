@@ -22,8 +22,8 @@
         <UI>
           <Type>Panel</Type>
           <Menu>AutoCut</Menu>
-          <Geometry><Size><Width>340</Width><Height>520</Height></Size>
-            <MinSize><Width>280</Width><Height>360</Height></MinSize></Geometry>
+          <Geometry><Size><Width>340</Width><Height>570</Height></Size>
+            <MinSize><Width>280</Width><Height>400</Height></MinSize></Geometry>
         </UI>
       </DispatchInfo>
     </Extension>

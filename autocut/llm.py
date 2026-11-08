@@ -4,7 +4,10 @@ import json
 import os
 import re
 
-DEFAULT_MODEL = os.environ.get("AUTOCUT_MODEL", "claude-sonnet-5-5")
+# "claude-sonnet-5-5" was never a real model id, so this path would have failed on the first live
+# call even with a key configured (caught 2026-11-08, before it ever made one). Override with
+# AUTOCUT_MODEL if a newer model is wanted.
+DEFAULT_MODEL = os.environ.get("AUTOCUT_MODEL", "claude-sonnet-5")
 DEFAULT_INSTRUCTION = ("Remove false starts, flubbed takes and repeated attempts at the same sentence "
                        "(keep the best, usually the last, take). Keep everything else.")
 
@@ -41,6 +44,13 @@ def plan_removals(words, instruction=None, model=DEFAULT_MODEL, client=None):
     """Returns {word_index: 'llm: <reason>'}."""
     import anthropic
 
+    # The panel exposes this through one text field, so the likeliest failure by far is that nobody
+    # set a key on the machine running the service. Say that, rather than surfacing an SDK traceback.
+    if client is None and not (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
+        raise RuntimeError(
+            "an instruction for Claude was given, but ANTHROPIC_API_KEY is not set for the autocut "
+            "service — set it in the shell that runs `autocut serve` and restart it, or clear the "
+            "instruction field to cut pauses and fillers only")
     client = client or anthropic.Anthropic()
     instruction = instruction or DEFAULT_INSTRUCTION
     removed = {}

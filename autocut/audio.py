@@ -57,7 +57,14 @@ def load_audio(path, sr=SR):
 
 
 class Envelope:
-    """Short-time energy in dB (25 ms window, 10 ms hop) plus adaptive thresholds."""
+    """Short-time energy in dB (25 ms window, 10 ms hop), a matching PEAK envelope, and adaptive
+    thresholds for both.
+
+    The peak series exists because mean energy over 25 ms smooths straight over a consonant burst:
+    a /t/ or /k/ release can sit 20 dB above the noise floor for 5 ms and still leave the window's
+    average looking like silence. A cut edge placed there clips the word. Energy decides where
+    speech *is*; the peak decides whether a given instant is safe to cut on.
+    """
 
     def __init__(self, audio, sr=SR, hop_ms=10, win_ms=25):
         hop, win = int(sr * hop_ms / 1000), int(sr * win_ms / 1000)
@@ -71,6 +78,26 @@ class Envelope:
         self.peak = float(np.percentile(self.db, 95))
         # "above the noise floor": at least 6 dB, or a quarter of the dynamic range
         self.thr = self.floor + max(6.0, 0.25 * (self.peak - self.floor))
+
+        # Peak of |sample| over the same windows: block maxima, then a rolling max across the
+        # blocks each window spans. Same length and indexing as self.db, so frame_at works for both.
+        blocks = max(1, int(np.ceil(win / hop)))
+        nb = len(audio) // hop
+        bmax = np.abs(audio[:nb * hop].astype(np.float64)).reshape(nb, hop).max(axis=1) if nb else np.zeros(1)
+        if len(bmax) < n + blocks:
+            bmax = np.concatenate([bmax, np.zeros(n + blocks - len(bmax))])
+        rolling = bmax[:n].copy()
+        for k in range(1, blocks):
+            rolling = np.maximum(rolling, bmax[k:n + k])
+        self.pk = 20 * np.log10(rolling + 1e-10)
+        self.pk_floor = float(np.percentile(self.pk, 5))
+        self.pk_peak = float(np.percentile(self.pk, 95))
+        self.pk_thr = self.pk_floor + max(6.0, 0.25 * (self.pk_peak - self.pk_floor))
+
+    def peak_db(self, a, b):
+        """Loudest single moment in [a, b] — catches the transient that mean_db averages away."""
+        i, j = self.frame_at(a), self.frame_at(b)
+        return float(np.max(self.pk[i:max(j, i) + 1]))
 
     def frame_at(self, t):
         return int(min(max(round((t - self.center) / self.hop), 0), len(self.db) - 1))

@@ -1,4 +1,5 @@
 faster-whisper>=1.1
+av<19  # faster-whisper 1.2.1 still calls av.open(..., metadata_errors=...), dropped in av 19
 anthropic>=0.40
 numpy
 scipy

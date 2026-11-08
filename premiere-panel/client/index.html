@@ -2,33 +2,152 @@
 <html><head><meta charset="utf-8"><title>AutoCut</title>
 <style>
   :root{color-scheme:dark}
-  body{margin:0;padding:12px;font:12px/1.4 system-ui,sans-serif;background:#232323;color:#ddd}
-  label{display:block;margin:10px 0 3px;color:#aaa}
-  input,textarea{width:100%;box-sizing:border-box;background:#323232;color:#eee;border:1px solid #4a4a4a;border-radius:3px;padding:5px}
-  textarea{height:54px;resize:vertical}
-  button{margin-top:8px;padding:6px 10px;background:#3d6fd6;color:#fff;border:0;border-radius:3px;cursor:pointer}
-  button.sec{background:#454545}
-  button:disabled{opacity:.5;cursor:default}
-  .row{display:flex;gap:6px}.row>*{flex:1}
-  #bar{height:6px;background:#383838;border-radius:3px;margin-top:10px;overflow:hidden}
+  *{box-sizing:border-box}
+  body{margin:0;font:12px/1.45 system-ui,sans-serif;background:#232323;color:#ddd}
+  button{font:inherit;color:#fff;background:#3d6fd6;border:0;border-radius:4px;padding:7px 11px;cursor:pointer}
+  button:disabled{opacity:.45;cursor:default}
+  button.sec{background:#3a3a3a;color:#ddd}
+  input{width:100%;background:#2c2c2c;color:#eee;border:1px solid #454545;border-radius:4px;padding:6px}
+  input:focus{outline:0;border-color:#3d6fd6}
+
+  .top{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333}
+  .top h1{font-size:13px;font-weight:600;margin:0;flex:1}
+  .dot{width:7px;height:7px;border-radius:50%;background:#4caf50;flex:0 0 auto}
+  .dot.off{background:#ff8a80}
+  .icon{background:none;padding:2px 6px;color:#999;font-size:14px}
+  .icon:hover{color:#ddd}
+
+  .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px}
+  .tile{display:block;text-align:left;background:#2c2c2c;border:1px solid #3c3c3c;border-radius:8px;padding:12px;color:#ddd}
+  .tile:hover{border-color:#3d6fd6;background:#313131}
+  .tile .ico{font-size:20px;line-height:1.1}
+  .tile .name{margin-top:8px;font-weight:600}
+  .tile .sub{color:#8d8d8d;font-size:11px}
+  .tile.soon{opacity:.45;cursor:default}
+  .tile.soon:hover{border-color:#3c3c3c;background:#2c2c2c}
+  .tile .soon-tag{float:right;font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:#777;
+                  border:1px solid #444;border-radius:3px;padding:1px 4px}
+
+  .pane{padding:12px}
+  .row{display:flex;gap:8px}
+  .row>div{flex:1}
+  label{display:block;color:#8d8d8d;font-size:11px;margin:0 0 3px}
+  .clip{margin:8px 0;padding:7px 9px;background:#2c2c2c;border:1px solid #3c3c3c;border-radius:4px;color:#8d8d8d}
+  .clip.set{color:#ddd;border-color:#4a5a78}
+  #go{width:100%;margin-top:12px;padding:9px}
+  #bar{height:3px;background:#333;border-radius:2px;margin-top:10px;overflow:hidden}
   #fill{height:100%;width:0;background:#3d6fd6;transition:width .3s}
-  #log{margin-top:8px;white-space:pre-wrap;color:#bbb}
+  #log{margin-top:8px;white-space:pre-wrap;color:#9e9e9e;font-size:11px;max-height:46vh;overflow:auto;
+       user-select:text;font-family:ui-monospace,Menlo,monospace;line-height:1.35}
   .err{color:#ff8a80}.warn{color:#ffd180}
+  .foot{display:flex;justify-content:space-between;margin-top:14px;color:#666;font-size:11px}
+  .link{background:none;color:#666;padding:0}
+  .link:hover{color:#aaa;text-decoration:underline}
+  #settings{padding:10px 12px;border-bottom:1px solid #333;background:#272727}
+
+  #tfind{width:100%;margin-top:10px;padding:9px}
+  #tbar{height:3px;background:#333;border-radius:2px;margin-top:10px;overflow:hidden}
+  #tfill{height:100%;width:0;background:#3d6fd6;transition:width .3s}
+  .sum{margin-top:10px;color:#bdbdbd}
+  #tlist{margin-top:8px;max-height:44vh;overflow:auto}
+  .take{display:flex;gap:8px;align-items:flex-start;padding:7px 8px;border:1px solid #3c3c3c;
+        border-radius:5px;margin-bottom:6px;background:#2a2a2a}
+  .take.on{border-color:#c0564a;background:#332a29}
+  .take .meta{color:#8d8d8d;font-size:10px;margin-bottom:2px}
+  .take .txt{color:#ddd;line-height:1.35}
+  .take .why{color:#7e7e7e;font-size:10px;margin-top:3px}
+  .take .mid{flex:1;min-width:0}
+  .take button{padding:4px 7px;font-size:11px}
+  .take button.bubble{flex:0 0 auto;width:16px;height:16px;padding:0;margin-top:4px;border-radius:50%;
+                      background:none;border:1.5px solid #777}
+  .take button.bubble:hover{border-color:#c0564a}
+  .take button.bubble.on{border-color:#c0564a;background:#c0564a;box-shadow:inset 0 0 0 3px #332a29}
+  .badge{display:inline-block;padding:0 4px;border-radius:3px;font-size:9px;letter-spacing:.04em;
+         text-transform:uppercase;border:1px solid #4a4a4a;color:#9e9e9e;margin-right:5px}
+  .badge.high{border-color:#8a5; color:#bd5}
+  .badge.medium{border-color:#885; color:#cc9}
+  .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .actions #tapply{flex:1;min-width:140px}
+  #tlog{margin-top:8px;white-space:pre-wrap;color:#9e9e9e;font-size:11px;user-select:text;
+        font-family:ui-monospace,Menlo,monospace;line-height:1.35;max-height:22vh;overflow:auto}
 </style></head><body>
-<div id="status">Checking service…</div>
-<label>Token (printed by <code>python -m autocut serve</code>)</label>
-<input id="token" type="password" autocomplete="off">
-<label>Media file</label>
-<input id="path" placeholder="Absolute path, or use the button">
-<button class="sec" id="pick">Use selected clip</button>
-<label>Instruction for Claude (optional; needs ANTHROPIC_API_KEY on the service)</label>
-<textarea id="prompt" placeholder="e.g. drop repeated takes and tangents"></textarea>
-<div class="row">
-  <div><label>Pause over (s)</label><input id="maxp" value="0.6"></div>
-  <div><label>Keep pause (s)</label><input id="keepp" value="0.3"></div>
+
+<div class="top">
+  <button class="icon" id="back" hidden>&#8592;</button>
+  <h1 id="title">AutoCut</h1>
+  <span class="dot off" id="dot" title="service"></span>
+  <button class="icon" id="gear" title="Settings">&#9881;</button>
 </div>
-<button id="go">Cut and import as sequence</button>
-<div id="bar"><div id="fill"></div></div>
-<div id="log"></div>
+
+<div id="settings" hidden>
+  <label>Service token (printed by <code>autocut serve</code>)</label>
+  <input id="token" type="password" autocomplete="off">
+</div>
+
+<div id="home">
+  <div class="tiles">
+    <button class="tile" id="tool-trim">
+      <div class="ico">&#9986;</div>
+      <div class="name">Cut pauses &amp; fillers</div>
+      <div class="sub">dead air, "um", "uh"</div>
+    </button>
+    <button class="tile" id="tool-takes">
+      <div class="ico">&#8635;</div>
+      <div class="name">Retakes &amp; stutters</div>
+      <div class="sub">review repeated takes one by one</div>
+    </button>
+    <button class="tile soon" aria-disabled="true"
+            title="Exporting a PowerPoint to mp4 carries the animations over, but they play at their own pace. This adds frame holds so each animation lands where the narration calls for it.">
+      <div class="ico">&#9647;<span class="soon-tag">soon</span></div>
+      <div class="name">Pace slide animations</div>
+      <div class="sub">frame holds to match the audio</div>
+    </button>
+    <button class="tile soon" aria-disabled="true"
+            title="Duplicates the clip two tracks up, colour-keys the slide away to isolate its text, and puts a highlight MOGRT on the track underneath, so the highlight sits behind the words.">
+      <div class="ico">&#9646;<span class="soon-tag">soon</span></div>
+      <div class="name">Highlight text</div>
+      <div class="sub">colour key + highlight mogrt</div>
+    </button>
+    <button class="tile soon" aria-disabled="true"
+            title="Lays white masks over the text that is still to be revealed and fades them out in time with the narration, so each line appears as it is spoken.">
+      <div class="ico">&#9744;<span class="soon-tag">soon</span></div>
+      <div class="name">Fade in text</div>
+      <div class="sub">white masks timed to the audio</div>
+    </button>
+  </div>
+</div>
+
+<div id="tool" class="pane" hidden>
+  <button class="sec" id="pick">Use clip from timeline</button>
+  <div class="clip" id="clip">No clip selected</div>
+  <div class="row">
+    <div><label>Pause over (s)</label><input id="maxp" value="0.6"></div>
+    <div><label>Trim to (s)</label><input id="keepp" value="0.3"></div>
+  </div>
+  <button id="go" disabled>Cut in place</button>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="log"></div>
+  <div class="foot">
+    <span>Test on a duplicated sequence.</span>
+    <button class="link" id="probe">Diagnose</button>
+  </div>
+</div>
+
+<div id="takes" class="pane" hidden>
+  <button class="sec" id="tpick">Use clip from timeline</button>
+  <div class="clip" id="tclip">No clip selected</div>
+  <button id="tfind" disabled>Find retakes</button>
+  <div id="tbar"><div id="tfill"></div></div>
+  <div id="tsum" class="sum" hidden></div>
+  <div id="tlist"></div>
+  <div class="actions" id="tactions" hidden>
+    <button class="sec" id="tmark">Mark all on timeline</button>
+    <button class="sec" id="tallhigh">Select high only</button>
+    <button class="sec" id="tall">Select all</button>
+    <button id="tapply" disabled>Remove selected</button>
+  </div>
+  <div id="tlog"></div>
+</div>
+
 <script src="main.js"></script>
 </body></html>

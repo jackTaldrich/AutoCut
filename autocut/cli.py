@@ -3,13 +3,15 @@ import os
 import sys
 
 from . import llm, pipeline
+from .config import DEFAULT_MODEL
 
 
 def build_parser():
     p = argparse.ArgumentParser(prog="autocut", description="Cut pauses, fillers and bad takes without clipping words.")
     p.add_argument("input")
     p.add_argument("-o", "--out-dir", default=None, help="output folder (default: next to the input)")
-    p.add_argument("--model", default="small.en", help="faster-whisper model: small.en, medium.en, large-v3 ...")
+    p.add_argument("--model", default=DEFAULT_MODEL,
+                   help=f"faster-whisper model (default {DEFAULT_MODEL}; bigger is NOT better for fillers — see README)")
     p.add_argument("--language", default=None)
     p.add_argument("--words", default=None, help="use this words.json instead of transcribing")
     p.add_argument("--retranscribe", action="store_true", help="ignore the cached transcript")
@@ -28,11 +30,36 @@ def build_parser():
     return p
 
 
+def models_main(argv):
+    """`autocut models` — what is cached, where, and how big. Answers "will this download again?"
+    without starting a job: a model listed here is opened with local_files_only, which cannot reach
+    the network. `autocut models <name>` fetches one ahead of time."""
+    from . import transcribe as T
+
+    for name in argv:
+        print(f"fetching {name} …")
+        T.load_model(name)
+    print(f"model cache: {T.MODEL_DIR}")
+    known = ["tiny.en", "base.en", "small.en", "medium.en", "large-v3"]
+    for name in known:
+        path = T.cached_path(name)
+        if not path:
+            print(f"  {name:10}  not downloaded")
+            continue
+        size = sum(os.path.getsize(os.path.join(dirpath, f))
+                   for dirpath, _d, files in os.walk(path) for f in files)
+        print(f"  {name:10}  {size / 1e6:7.0f} MB  {path}"
+              + ("   <- used by default" if name == DEFAULT_MODEL else ""))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "serve":
         from .server import main as serve_main
         return serve_main(argv[1:])
+    if argv and argv[0] == "models":
+        return models_main(argv[1:])
 
     a = build_parser().parse_args(argv)
     options = {

@@ -10,13 +10,27 @@ pip install -r requirements.txt            # needs ffmpeg + ffprobe on PATH
 python -m autocut talk.mp4                 # plan + render
 python -m autocut talk.mp4 --no-render --verify
 python -m autocut serve                    # local service for the panel (127.0.0.1:8765)
+pkill -f 'autocut serve'                   # stop it — closing its Terminal window does NOT
 
 python tests/test_planner.py               # clipping + filler-removal sweeps (synthetic speech)
 python tests/test_integration.py           # real ffmpeg render, frame alignment, XML/EDL
 python tests/test_server.py                # auth, validation, real jobs through the API
+
+sh premiere-panel/install.sh               # copy the panel into Premiere's extensions folder
+python -m autocut models                   # what's in the model cache, and pre-fetch by name
 ```
 
-All three must pass before you commit. None of them need the network or a Whisper model.
+All three tests must pass before you commit. None of them need the network or a Whisper model.
+
+**A running service keeps the code it started with.** Every change to `autocut/*.py` needs the
+service restarted before the panel sees it. Closing its Terminal window does not stop it — only
+`pkill -f 'autocut serve'` or Ctrl-C does. Do not leave a detached service running: it holds port
+8765 and makes the next `python -m autocut serve` fail.
+
+**After editing anything in `premiere-panel/` (host.jsx, main.js, index.html, the manifest), run
+`sh premiere-panel/install.sh`.** Premiere loads the copy under
+`~/Library/Application Support/Adobe/CEP/extensions/com.autocut.panel`, not the repo. Then fully
+restart Premiere: ExtendScript changes don't reload any other way.
 
 ## Architecture
 
@@ -31,58 +45,23 @@ All three must pass before you commit. None of them need the network or a Whispe
 ## Invariants. Do not break these
 
 1. **Transcript decides what; audio decides where.** Never place a cut edge from a transcript timestamp alone.
-2. **Word spans are only ever extended outward** (`refine_words`), never shrunk.
-3. **A removal edge is accepted only if the audio on the kept side is quiet** (`_place_removal_edge`).
-   If none qualifies, drop the cut and add a warning. A dropped cut is correct, a clipped word is not.
+2. **Word spans are only ever extended outward** (`refine_words`), never shrunk. The one exception
+   runs the other way on purpose: `tighten_removal` hands back the *silent* ends of a span that is
+   about to be REMOVED (Whisper's filler timestamps can be wildly long), which only ever makes a cut
+   smaller, and gives back nothing audible — so a removed word can't be left as a fragment.
+3. **A removal edge is accepted only if the audio on the kept side is quiet — by BOTH mean energy
+   and PEAK** (`_place_removal_edge`/`_kept_side_quiet`). Mean energy over a 25 ms window smooths
+   straight over a consonant burst, and a cut placed on one clips the word. If no edge qualifies,
+   drop the cut and add a warning. A dropped cut is correct, a clipped word is not: **not clipping
+   beats removing every filler.** For the same reason `cfg.trim_fillers` (`_shorten_filler`, kind
+   `filler_trim`) is OFF by default: a filler's span can overrun into the neighbouring word, so a
+   cut inside it is not guaranteed to be filler on both sides.
 4. **Cut edges sit on the video frame grid**, or audio/video drift apart over many cuts.
-5. **Don't loosen a test threshold to make it pass.** The planner test measures both words clipped AND
-   fillers removed on purpose: an early version passed because it silently dropped every filler cut.
+5. **An instrument that exempts a case cannot be trusted about that case.** `edge_safety` measures
+   **every** cut, with no exemptions: if a kind cannot pass, that kind is the problem.
+   `tests/test_planner.py::check_no_loud_cut_edges` pins both halves.
+5b. **Don't loosen a test threshold to make it pass.** The planner test measures both words clipped AND
+   fillers removed on purpose: a test on clipping alone passes by dropping every filler cut.
 6. Fades at cut edges are 8 ms, not overlapping crossfades (those shift sync).
 7. The server must stay locked down: 127.0.0.1 only, bearer token, Host-header check, whitelisted options,
    no network-supplied transcript paths. It reads files and runs ffmpeg for whoever holds the token.
-
-## What is NOT verified. Start here on your machine
-
-The first session was in a sandbox that blocks the Whisper model download, so:
-
-1. **Real Whisper on real speech has never run.** Everything was tuned on synthetic speech. First job:
-   run on 2-3 minutes of real footage with `--verify`, look at the report, listen to the cuts, then tune
-   `pre_pad`/`post_pad`/`max_pause` in `config.py`. If real tails are longer than the 150 ms `post_pad`,
-   raise it. Add a short real clip (with the words.json) as a regression fixture if the footage is shareable.
-2. The Claude prompt step (`llm.py`) has only had its reply parsing tested, never a live API call.
-3. `--verify` (re-transcribe the output and diff) is untested.
-4. The XML has never been opened in Premiere. It parses and the frame math is checked, nothing more.
-5. Known degradation: transcript timestamps off by 300 ms or more, and background noise near -24 dBFS.
-
-## Premiere panel: contract and status
-
-A CEP panel (Window > Extensions) lives in `premiere-panel/` (install.ps1 / install.sh). It is written but has
-never been loaded in Premiere. It is a thin client of the service:
-
-```
-GET  /health                  -> {"ok": true, "version": "..."}        (no token)
-POST /plan                    {"path": "/abs/file.mp4", "out_dir": "/abs" (optional),
-                               "options": {"prompt": "...", "model": "small.en", "max_pause": 0.6,
-                                           "keep_pause": 0.3, "pre_pad": 0.08, "post_pad": 0.15,
-                                           "fillers": "um,uh", "soft_fillers": false,
-                                           "cut_untranscribed": false, "render": false, "verify": false}}
-                              -> 202 {"id": "..."}
-GET  /jobs/<id>               -> {"status": "queued|running|done|error", "stage", "progress" 0-1,
-                                  "message", "result": {...cuts, warnings, files.xml...}, "error"}
-```
-Every call except /health needs `Authorization: Bearer <token>` (token printed by `autocut serve`, stored
-at `~/.autocut/token`). Panel flow: pick media file -> POST /plan with `render:false` -> poll -> import
-`result.files.xml` into the project -> the editable "(autocut)" sequence appears.
-
-Open questions that need a real Premiere to answer (CEP vs UXP is undecided):
-- **CEP** panels (Window > Extensions) are reported not to load in Premiere 2026 on at least one
-  Windows setup (github.com/tmoroney/auto-subs/issues/571). Verify on the actual version before building.
-- **UXP** (Window > UXP Plugins, Premiere 25.6+, beta) is Adobe's direction. Unconfirmed: reading clip media
-  paths from the active sequence, and `project.importFiles` for xmeml. Workaround for the first: let the user
-  pick the file with the UXP file picker. UXP reaching localhost needs the network permission in its manifest.
-- Whichever is chosen, test importing `result.files.xml` first. If Premiere rejects it, fall back to the EDL.
-
-## Style
-
-Plain Python 3.9+, stdlib + numpy/scipy/faster-whisper/anthropic only. No PyTorch (heavy install).
-Comments explain why, not what. Keep functions small and the invariants above visible.

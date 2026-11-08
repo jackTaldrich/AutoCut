@@ -1,7 +1,54 @@
+# Python
 __pycache__/
 *.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Secrets and local settings
+.env
+.env.*
+*.pem
+*.key
+
+# autocut output: support files default to a hidden folder next to the source
+.autocut/
 *.words.json
 *.cut.*
 *.cuts.json
 *.report.txt
+*.edl
+
+# Footage, audio and Premiere projects (the tests generate their own synthetic speech)
+*.mp4
+*.mov
+*.mkv
+*.m4v
+*.wav
+*.aif
+*.aiff
+*.m4a
+*.mp3
+*.aac
+*.flac
+*.pkf
+*.prproj
+*.prin
+
+# Private reference screenshots
+ref images/
+
+# Tooling
+CLAUDE.local.md
+.claude/
+graphify-out/
+.vscode/
+.idea/
+*.log
+
+# OS
 .DS_Store
+Thumbs.db

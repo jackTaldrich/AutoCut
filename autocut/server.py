@@ -9,6 +9,7 @@ Security model (this service reads files by path and runs ffmpeg, so it is locke
   - one job at a time; nothing is deleted or overwritten except autocut's own output files
 """
 import argparse
+import errno
 import hmac
 import json
 import os
@@ -22,10 +23,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, pipeline
 
-MEDIA_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mxf", ".wav", ".mp3", ".m4a", ".aac", ".flac"}
+# Audio-only containers matter as much as the video ones: the Premiere panel's own export is
+# audio-only (2026-11-08) and Premiere's uncompressed-audio preset writes AIFF, which this list
+# rejected on the first real run. Whitelisting a container is not a security decision — ffmpeg
+# decides what it will decode either way — it is a "don't hand the service a .pdf" check.
+MEDIA_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mxf",
+             ".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac"}
 MAX_BODY = 64 * 1024
-BOOL_OPTS = {"smart", "soft_fillers", "cut_untranscribed", "render", "verify", "retranscribe"}
+BOOL_OPTS = {"smart", "soft_fillers", "cut_stutters", "cut_untranscribed", "render", "verify",
+             "retranscribe", "write_files", "detect_retakes"}
 FLOAT_OPTS = set(pipeline.FLOAT_OPTS)
+CLIP_OPTS = dict(pipeline.CLIP_OPTS, **pipeline.FPS_OPTS)
 
 
 def token_path(home=None):
@@ -75,6 +83,13 @@ def validate_plan(body, allow_words=False):
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise BadRequest(f"{k} must be a number")
             lo, hi = pipeline.FLOAT_OPTS[k]
+            if not lo <= v <= hi:
+                raise BadRequest(f"{k} must be between {lo} and {hi}")
+            opts[k] = float(v)
+        elif k in CLIP_OPTS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise BadRequest(f"{k} must be a number")
+            lo, hi = CLIP_OPTS[k]
             if not lo <= v <= hi:
                 raise BadRequest(f"{k} must be between {lo} and {hi}")
             opts[k] = float(v)
@@ -211,7 +226,23 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="autocut serve", description="Local service for the Premiere panel (127.0.0.1 only).")
     p.add_argument("--port", type=int, default=8765)
     a = p.parse_args(argv)
-    srv = make_server(a.port)
+    try:
+        srv = make_server(a.port)
+    except OSError as e:
+        # EADDRINUSE is the one startup failure that happens in normal use: an earlier service is
+        # still running (closing its Terminal window does NOT stop it), so the raw traceback is
+        # pure noise. Say what is true and what to do about it.
+        if e.errno != errno.EADDRINUSE:
+            raise
+        print(f"port {a.port} is already in use — most likely an autocut service that is still "
+              f"running from earlier (closing its window does not stop it).", file=sys.stderr)
+        print(f"  see what has it:  lsof -nP -iTCP:{a.port} -sTCP:LISTEN", file=sys.stderr)
+        print(f"  stop it:          pkill -f 'autocut serve'", file=sys.stderr)
+        print(f"  or use another:   python -m autocut serve --port {a.port + 1}", file=sys.stderr)
+        print("\nIf that service is healthy you do not need a second one: the panel talks to "
+              f"whichever is listening on {a.port}. Note a running service keeps the code it "
+              "started with, so restart it after changing autocut's Python.", file=sys.stderr)
+        return 1
     print(f"autocut {__version__} listening on http://127.0.0.1:{srv.server_address[1]}")
     print(f"token (paste into the panel): {srv.token}")
     print(f"token file: {token_path()}")

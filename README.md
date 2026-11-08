@@ -30,7 +30,7 @@ python -m autocut talk.mp4 --no-render
 python -m autocut talk.mp4 --verify
 ```
 
-Outputs (next to the input, or `-o DIR`):
+Outputs (in a `.autocut/` folder next to the input, or `-o DIR`):
 
 | file | what it is |
 | --- | --- |
@@ -50,11 +50,30 @@ gapless, correct frame math) but **I have not been able to open it in Premiere**
 python -m autocut serve        # http://127.0.0.1:8765, prints a token; also stored in ~/.autocut/token
 ```
 
+Or just double-click `autocut-serve.command` in Finder — same thing, no command line needed.
+
 A panel posts a media file path, polls for progress, then imports the generated XML. Localhost only, every
-call except `/health` needs the token, and only whitelisted options are accepted. The endpoint contract is
-in `CLAUDE.md`. The panel is in `premiere-panel/`: run `install.ps1` (Windows) or `install.sh` (Mac), restart Premiere, open
+call except `/health` needs the token, and only whitelisted options are accepted. The panel is in `premiere-panel/`: run `install.ps1` (Windows) or `install.sh` (Mac), restart Premiere, open
 Window > Extensions > AutoCut. **It has never been loaded in Premiere.** Adobe's CEP panels are reported not to
 load in Premiere 2026 on some setups; if it doesn't appear, a UXP version is the next step.
+
+The endpoint contract:
+
+```
+GET  /health                  -> {"ok": true, "version": "..."}        (no token)
+POST /plan                    {"path": "/abs/file.mp4", "out_dir": "/abs" (optional),
+                               "options": {"prompt": "...", "model": "small.en", "max_pause": 0.6,
+                                           "keep_pause": 0.3, "pre_pad": 0.08, "post_pad": 0.15,
+                                           "fillers": "um,uh", "soft_fillers": false,
+                                           "cut_untranscribed": false, "render": false, "verify": false,
+                                           "write_files": true, "clip_start": 12.3, "clip_end": 48.0,
+                                           "fps_override": 29.97}}
+                              -> 202 {"id": "..."}
+GET  /jobs/<id>               -> {"status": "queued|running|done|error", "stage", "progress" 0-1,
+                                  "message", "result": {...cuts, warnings, files.xml...}, "error"}
+```
+
+Every call except `/health` needs `Authorization: Bearer <token>`.
 
 ## How it avoids clipping words
 
@@ -72,9 +91,24 @@ load in Premiere 2026 on some setups; if it doesn't appear, a UXP version is the
 Tuning flags: `--max-pause`, `--keep-pause`, `--pre-pad`, `--post-pad`, `--fillers um,uh,...`,
 `--soft-fillers` (pause-flanked "like", "you know", "I mean"), `--cut-untranscribed`.
 
-Whisper tends to silently delete "um"/"uh" from transcripts. The tool prompts it toward verbatim output;
-anything the VAD hears but Whisper never transcribed is **listed in the report** (not cut) unless you pass
+Whisper tends to silently delete "um"/"uh" from transcripts. The nudge back toward verbatim output goes in
+as `hotwords`, which conditions **every** window — an `initial_prompt` only conditions the first 30 seconds,
+and on real speech that was the difference between 2 and 18 fillers found in a three-minute slice. Note that
+**a bigger model is not better here**: on that same slice small.en found 18 fillers, medium.en 9 (it tidies
+disfluencies away) and large-v3 32 — but large-v3 puts most of them inside continuous speech, where cutting
+would clip a word, so none of them survived edge placement and small.en's did. `small.en` is the default.
+Models download once into `~/.autocut/models` and are then opened with `local_files_only`, so no run
+touches the network; `python -m autocut models` shows what is cached and pre-fetches by name.
+Transcription uses faster-whisper's batched pipeline where available — measured at 9-14x realtime
+against 2x for the plain path.
+
+Anything the VAD hears but Whisper never transcribed is **listed in the report** (not cut) unless you pass
 `--cut-untranscribed`, since it could be a real word Whisper missed.
+
+Filler matching also covers stretched spellings — "ummmm", "uhhh", "errrr" match "um"/"uh"/"er" — and the
+report's `fillers:` section says how many were detected, how many were actually removed, and which tokens
+*looked* like fillers without being in the word set ("huh", "ooh", "ahem"), so you can see what your own
+footage needs before touching `--fillers`.
 
 ## What was tested, and what wasn't
 

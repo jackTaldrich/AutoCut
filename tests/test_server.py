@@ -94,9 +94,60 @@ def main():
     assert not [t for t in real if any(min(t["end"], c["end"]) - max(t["start"], c["start"]) > 0.005 for c in res["cuts"])]
     ok(f"plan-only job: {res['cut_count']} cuts, {res['original_duration']:.1f}s -> {res['new_duration']:.1f}s, XML written, 0 words clipped")
 
+    # The Premiere panel's export is audio-only, and Premiere's uncompressed preset writes AIFF —
+    # which the media whitelist rejected on the first real run (2026-11-08), after the export itself
+    # had worked. So this pins the whole audio-only path through the API: accepted by validation,
+    # probed with no video stream, planned with the frame rate supplied as fps_override.
+    aif = os.path.join(tmp, "audio_only.aif")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", wav, aif], check=True)
+    code, r = call(port, "POST", "/plan", {"path": aif, "out_dir": os.path.join(tmp, "out_aif"),
+                                           "options": {"words": words, "render": False, "fps_override": 29.97}})
+    assert code == 202, (code, r)
+    for _ in range(240):
+        _, ja = call(port, "GET", "/jobs/" + r["id"])
+        if ja["status"] in ("done", "error"):
+            break
+        time.sleep(0.5)
+    assert ja["status"] == "done", ja
+    acuts = ja["result"]["cuts"]
+    assert ja["result"]["cut_count"] > 0
+    assert not [t for t in real if any(min(t["end"], c["end"]) - max(t["start"], c["start"]) > 0.005 for c in acuts)]
+    ok(f"audio-only source (.aif, no video stream): {ja['result']['cut_count']} cuts, 0 words clipped")
+
     j = run_job({"words": words, "render": True})
     assert j["status"] == "done" and os.path.getsize(j["result"]["files"]["video"]) > 1000
     ok("job with render: video written; progress reached " + f"{j['progress']:.0%}")
+
+    # --- "cut in place" (write_files:False): nothing touches disk but the transcript cache --------
+    quiet_dir = os.path.join(tmp, "out_quiet")
+    code, r = call(port, "POST", "/plan", {"path": src, "out_dir": quiet_dir, "options": {"words": words, "render": False, "write_files": False}})
+    assert code == 202, (code, r)
+    for _ in range(240):
+        _, j = call(port, "GET", "/jobs/" + r["id"])
+        if j["status"] in ("done", "error"):
+            break
+        time.sleep(0.5)
+    assert j["status"] == "done", j
+    res = j["result"]
+    assert res["cut_count"] > 0 and res["cuts"] and res["warnings"] is not None  # still fully in the response
+    assert set(res["files"]) == {"words"}, res["files"]  # no cuts/report/xml/edl keys
+    assert os.listdir(quiet_dir) == [] if os.path.isdir(quiet_dir) else True
+    ok(f"write_files:False job: {res['cut_count']} cuts returned in the response, nothing written to {quiet_dir}")
+
+    # --- no out_dir given: support files land in a hidden .autocut/ next to the source, not beside it
+    code, r = call(port, "POST", "/plan", {"path": src, "options": {"words": words, "render": False}})
+    assert code == 202, (code, r)
+    for _ in range(240):
+        _, j = call(port, "GET", "/jobs/" + r["id"])
+        if j["status"] in ("done", "error"):
+            break
+        time.sleep(0.5)
+    assert j["status"] == "done", j
+    default_dir = os.path.join(os.path.dirname(src), ".autocut")
+    xml_path = j["result"]["files"]["xml"]
+    assert os.path.dirname(xml_path) == default_dir, xml_path
+    assert not os.path.exists(os.path.join(os.path.dirname(src), os.path.basename(xml_path)))  # not scattered beside the footage
+    ok(f"no out_dir: support files went to {default_dir}, not scattered next to the source")
 
     # --- failures come back as clean errors, not crashes ---------------------
     code, r = call(port, "POST", "/plan", {"path": junk, "options": {"words": words}})
