@@ -1,4 +1,5 @@
 """The whole job as one function, shared by the CLI and the local server (Premiere panel)."""
+import hashlib
 import json
 import os
 import shutil
@@ -198,6 +199,91 @@ def filler_lines(fillers):
     return lines
 
 
+def live_pieces(words, pieces):
+    """{word_index: piece_index} for the words whose middle is still on the timeline."""
+    out = {}
+    for i, w in enumerate(words):
+        mid = (w["start"] + w["end"]) / 2
+        for p, (lo, hi) in enumerate(pieces):
+            if lo <= mid <= hi:
+                out[i] = p
+                break
+    return out
+
+
+def _context(words, piece_of, first, last, n=8):
+    """The words either side of a removal, so the reviewer reads the sentence as it will play."""
+    p = piece_of[first]
+    before = [i for i in range(max(0, first - n), first) if piece_of.get(i) == p]
+    after = [i for i in range(last + 1, min(len(words), last + 1 + n)) if piece_of.get(i) == p]
+    return " ".join(words[i]["text"].strip() for i in before), " ".join(words[i]["text"].strip() for i in after)
+
+
+def _span_on_timeline(words, piece_of, pieces, a, b):
+    """Where words a..b sit, inside their pieces. A word counts as live by its middle, so its raw
+    span can overhang the piece it is in, and the panel can only place a time that is in one."""
+    return (round(max(float(words[a]["start"]), pieces[piece_of[a]][0]), 6),
+            round(min(float(words[b]["end"]), pieces[piece_of[b]][1]), 6))
+
+
+def ai_review(words, refined, env, vad, fps, cfg, fillers, pieces, o, cache_dir, note):
+    """Claude's reading of the whole talk as a list of proposals for a person to accept.
+
+    Each proposal carries its own finished cut, already through the audio gate, or the reason it has
+    none. Nothing here depends on which others get accepted, so the panel can apply any combination
+    without another round trip. Claude's reply is kept in the cache slot: a retry, or reopening the
+    panel, must not pay for the same answer twice.
+    """
+    piece_of = live_pieces(words, pieces)
+    if not piece_of:
+        raise RuntimeError("no transcribed words in the part of this source that is on the timeline")
+    anchors = planner.find_anchors(refined, env, vad, fps, cfg)
+    stutters = planner.find_stutters(words, fillers, cfg)
+    unheard = planner.untranscribed_spans(words, refined, vad, cfg)
+    text = llm.build_transcript(words, refined, env, anchors, fillers, stutters, unheard, piece_of, pieces)
+    model = o.get("llm_model") or llm.EDIT_MODEL
+    instruction = o.get("prompt") or ""
+    ident = hashlib.sha1("\0".join([llm.EDIT_SYSTEM, model, instruction, str(cfg.max_pause),
+                                    str(cfg.keep_pause), text]).encode("utf-8")).hexdigest()
+    path = os.path.join(cache_dir, "ai_edit.json")
+    reply = None
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        if saved.get("ident") == ident:
+            reply = saved["reply"]
+    except (OSError, ValueError, KeyError):
+        pass
+    cached = reply is not None
+    if not cached:
+        note("claude", 0.45, f"Claude is reading {len(piece_of)} words")
+        reply = llm.plan_edit(text, set(piece_of), instruction, cfg.max_pause, cfg.keep_pause, model,
+                              progress=lambda s: note("claude", 0.45, f"Claude is editing the talk ({s:.0f}s)"))
+        try:
+            with open(path, "w") as f:
+                json.dump({"ident": ident, "reply": reply}, f)
+        except OSError:
+            pass
+
+    proposals, ai_cuts = [], []
+    for r in reply["removals"]:
+        a, b = r["first_word"], r["last_word"]
+        if a not in piece_of or b not in piece_of:      # a cached reply for an older timeline
+            continue
+        cut, why = planner.range_cut(a, b, anchors, piece_of, pieces, refined, env, cfg)
+        before, after = _context(words, piece_of, a, b)
+        start, end = _span_on_timeline(words, piece_of, pieces, a, b)
+        # start/end are for finding the words on the timeline. Only `cut` is ever cut.
+        proposals.append(dict(r, text=" ".join(words[i]["text"].strip() for i in range(a, b + 1)),
+                              before=before, after=after, start=start, end=end, why_not=why,
+                              cut=None if cut is None else {"start": round(cut.start, 6), "end": round(cut.end, 6), "kind": cut.kind}))
+        if cut:
+            ai_cuts.append(cut)
+    return {"model": reply.get("model", model), "summary": reply["summary"], "cached": cached,
+            "usage": reply.get("usage"), "proposals": proposals, "keep_pauses": reply["keep_pauses"],
+            "anchors": len(anchors), "words": len(piece_of), "dropped": reply.get("dropped", 0)}, ai_cuts, anchors
+
+
 def run(src, out_dir=None, options=None, progress=None):
     """Plan (and optionally render) the edit. Returns a JSON-serialisable result dict.
 
@@ -217,6 +303,10 @@ def run(src, out_dir=None, options=None, progress=None):
     o = dict(options or {})
     note = progress or (lambda stage, frac, msg="": None)
     cfg = make_config(o)
+    ai_edit = bool(o.get("ai_edit"))
+    if ai_edit:
+        llm.require_key()
+        cfg.cut_stutters = False           # Claude decides those, with the detector's hits marked for it
     src = os.path.abspath(src)
     out_dir = os.path.abspath(out_dir) if out_dir else os.path.join(os.path.dirname(src), ".autocut")
     os.makedirs(out_dir, exist_ok=True)
@@ -285,7 +375,7 @@ def run(src, out_dir=None, options=None, progress=None):
     stutters_found = planner.find_stutters(words, fillers_found, cfg) if cfg.cut_stutters else {}
     for _i, _k in stutters_found.items():
         removed.setdefault(_i, _k)
-    if o.get("prompt") or o.get("smart"):
+    if (o.get("prompt") or o.get("smart")) and not ai_edit:
         note("claude", 0.55, "asking Claude which words to cut")
         for i, k in llm.plan_removals(words, o.get("prompt"), o.get("llm_model") or llm.DEFAULT_MODEL).items():
             removed.setdefault(i, k)
@@ -294,6 +384,19 @@ def run(src, out_dir=None, options=None, progress=None):
     refined = planner.refine_words(words, env, cfg)
     extra = planner.untranscribed_spans(words, refined, vad, cfg) if cfg.cut_untranscribed else []
     cuts, warnings = planner.plan_cuts(words, refined, removed, env, vad, info["fps"], cfg, extra)
+    ai, ai_cuts = None, []
+    if ai_edit:
+        lo = float(o.get("clip_start") or 0.0)
+        hi = float(o["clip_end"]) if o.get("clip_end") is not None else info["duration"]
+        if info["fps"]:
+            lo, hi = round(lo * info["fps"]) / info["fps"], round(hi * info["fps"]) / info["fps"]
+        pieces = [tuple(p) for p in sorted(o["pieces"])] if o.get("pieces") else [(lo, hi)]
+        ai, ai_cuts, anchors = ai_review(words, refined, env, vad, info["fps"], cfg, fillers_found, pieces, o,
+                                         os.path.dirname(words_path), note)
+        note("plan", 0.75, "planning cuts")
+        held = planner.pause_cuts_to_keep(cuts, anchors, ai["keep_pauses"])
+        ai["kept_pause_count"] = len(held)
+        cuts = [c for c in cuts if not any(c is h for h in held)]
     keeps = planner.keep_segments(cuts, info["duration"])
     if o.get("clip_start") is not None or o.get("clip_end") is not None:
         lo = float(o.get("clip_start") or 0.0)
@@ -308,7 +411,8 @@ def run(src, out_dir=None, options=None, progress=None):
     flagged = [] if cfg.cut_untranscribed else planner.untranscribed_spans(words, refined, vad, cfg)
     fillers = removal_detail(words, fillers_found, cuts, env, refined, cfg)
     stutters = removal_detail(words, stutters_found, cuts, env, refined, cfg)
-    edges = edge_safety(env, cuts, cfg)
+    # Every cut the run could make, Claude's included: this instrument does not get to exempt any.
+    edges = edge_safety(env, cuts + ai_cuts, cfg)
 
     cuts_json = [{"start": round(c.start, 6), "end": round(c.end, 6), "kind": c.kind} for c in cuts]
     by_kind = {}
@@ -353,6 +457,8 @@ def run(src, out_dir=None, options=None, progress=None):
         "fillers": fillers, "stutters": stutters, "edge_safety": edges,
         "summary": head, "files": files,
     }
+    if ai:
+        result["ai"] = ai
     # Retake candidates are DETECTION ONLY and come back ranked, never as cuts: on real material the
     # top-ranked candidate was a false positive (parallel construction, two cases being explained),
     # so a human decides each one. See planner.find_retakes.

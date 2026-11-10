@@ -2,6 +2,7 @@
 Compares timestamp-trusting baselines against autocut, then sweeps timestamp error and noise
 to find where autocut itself breaks."""
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -256,6 +257,196 @@ def check_stutter_detection():
     return bad
 
 
+# Claude picks the words, so everything that can go wrong in the AUDIO has to be impossible by the
+# time its choice reaches a cut. Measured over every pair of anchors in the sweep: a removal between
+# two anchors takes all of its own words and touches none of the others, including with a bad aligner.
+def check_range_cuts():
+    cfg, bad = Config(), []
+    wrong = pairs = anchors_total = 0
+    for late, early in [(0, 0), (0.06, 0.08), (0.12, 0.15)]:
+        for seed in SEEDS:
+            x, truth = make_clip(seed)
+            words = jittered_transcript(truth, seed, late_start=late, early_end=early)
+            env = A.Envelope(x)
+            refined = planner.refine_words(words, env, cfg)
+            anchors = planner.find_anchors(refined, env, [], FPS, cfg)
+            anchors_total += len(anchors)
+            piece_of = {i: 0 for i in range(len(words))}
+            pieces = [(0.0, env.duration)]
+            for k, an in anchors.items():
+                # the silence really is between those two words, not one word over
+                if ((an.cut_starts_at is not None and an.cut_starts_at < truth[k]["end"] - 0.005)
+                        or (an.cut_ends_at is not None and an.cut_ends_at > truth[k + 1]["start"] + 0.005)):
+                    wrong += 1
+            ks = sorted(k for k, an in anchors.items() if an.cut_starts_at is not None and an.cut_ends_at is not None)
+            for a, b in zip(ks, ks[2:]):                 # a removal from just after one anchor to just before another
+                cut, why = planner.range_cut(a + 1, b, anchors, piece_of, pieces, refined, env, cfg)
+                if cut is None:
+                    bad.append(f"seed {seed}: refused words between two anchors: {why}")
+                    continue
+                pairs += 1
+                kept = truth[:a + 1] + truth[b + 1:]
+                gone = truth[a + 1:b + 1]
+                cc = [(cut.start, cut.end)]
+                if clipped(kept, cc):
+                    bad.append(f"seed {seed}: range cut {cut.start:.2f}-{cut.end:.2f}s clipped a kept word")
+                # the same 5 ms that `clipped` allows, applied to the other side of the cut. A moment
+                # stays as far from the KEPT word as it can, which is what keeps that word whole, so a
+                # removed word's fading end may survive within the search reach if it is itself quiet.
+                moment = anchors[a].length == 0 or anchors[b].length == 0
+                allowed = cfg.moment_reach / FPS if moment else 0.005
+                if any((1 - covered(t, cc)) * (t["end"] - t["start"]) > allowed for t in gone):
+                    bad.append(f"seed {seed}: range cut left part of a removed word behind")
+                loud = env.pk_thr + cfg.moment_margin
+                if moment and any(env.sample_peak_db(t["start"], cut.start) > loud or env.sample_peak_db(cut.end, t["end"]) > loud
+                                  for t in gone):
+                    bad.append(f"seed {seed}: what a moment left of a removed word is audible")
+                if abs(cut.start * FPS - round(cut.start * FPS)) > 1e-6 or abs(cut.end * FPS - round(cut.end * FPS)) > 1e-6:
+                    bad.append(f"seed {seed}: range cut off the frame grid")
+    if wrong:
+        bad.append(f"{wrong} of {anchors_total} anchors were matched to the wrong word boundary")
+
+    # A silence inside one claimed word (a stop's closure, or a merged token) says nothing about
+    # which words it falls between, so it must not become somewhere a removal can start.
+    import numpy as np
+    from synth import vowel
+    rng = np.random.default_rng(3)
+    tone = lambda d: vowel(d, 120, rng)
+    gap = lambda d: np.zeros(int(d * SR))
+    y = np.concatenate([gap(0.5), tone(0.3), gap(0.3), tone(0.2), gap(0.2), tone(0.2), gap(0.3), tone(0.3), gap(0.5)])
+    y = (y + rng.normal(0, 0.0025, len(y))).astype(np.float32)
+    # word 1 claims a span that runs across the 0.2 s silence inside it; words 0 and 2 are honest
+    w = [{"text": "aa", "start": 0.5, "end": 0.8}, {"text": "bb", "start": 1.1, "end": 1.7}, {"text": "cc", "start": 2.0, "end": 2.3}]
+    env = A.Envelope(y)
+    ref = planner.refine_words(w, env, cfg)
+    an = planner.find_anchors(ref, env, [], FPS, cfg)
+    if sorted(an) != [0, 1]:
+        bad.append(f"expected anchors at the two real gaps only, got {sorted(an)}")
+    all_live = {0: 0, 1: 0, 2: 0}
+    if planner.range_cut(1, 1, {0: an[0]}, all_live, [(0.0, env.duration)], ref, env, cfg)[0] is not None:
+        bad.append("a removal with no silence at its end must be refused, not moved")
+
+    # Already-cut sequences: the edge of a piece needs no anchor, and a range across pieces is refused.
+    two = {0: 0, 1: 0, 2: 1}
+    pieces = [(0.0, 1.9), (1.95, env.duration)]
+    cut, _ = planner.range_cut(2, 2, an, two, pieces, ref, env, cfg)
+    if cut is None or abs(cut.start - 1.95) > 1e-9 or abs(cut.end - env.duration) > 1e-9:
+        bad.append(f"a range filling a piece should run edge to edge, got {cut}")
+    if planner.range_cut(1, 2, an, two, pieces, ref, env, cfg)[0] is not None:
+        bad.append("a range across an earlier cut must be refused")
+
+    # A brief dip between two words is enough to cut on. Words that run together give nothing.
+    z = np.concatenate([gap(0.5), tone(0.3), gap(0.09), tone(0.3), tone(0.3), gap(0.5)])
+    z = (z + rng.normal(0, 0.0025, len(z))).astype(np.float32)
+    w3 = [{"text": "aa", "start": 0.5, "end": 0.8}, {"text": "bb", "start": 0.89, "end": 1.19}, {"text": "cc", "start": 1.19, "end": 1.49}]
+    env3 = A.Envelope(z)
+    ref3 = planner.refine_words(w3, env3, cfg)
+    an3 = planner.find_anchors(ref3, env3, [], FPS, cfg)
+    if sorted(an3) != [0]:
+        bad.append(f"expected a moment at the 90 ms dip only, got {sorted(an3)}")
+    else:
+        for name, edge in (("start", an3[0].cut_starts_at), ("end", an3[0].cut_ends_at)):
+            if edge is None or not 0.795 <= edge <= 0.895 or abs(edge * FPS - round(edge * FPS)) > 1e-6:
+                bad.append(f"the {name} edge of a moment must be on the grid, inside the dip, got {edge}")
+        three = {0: 0, 1: 0, 2: 0}
+        cut, why = planner.range_cut(0, 0, an3, three, [(0.0, env3.duration)], ref3, env3, cfg)
+        if cut is None or cut.end > 0.895:
+            bad.append(f"removing the word before a moment should stop at the next word, got {cut} ({why})")
+        if planner.range_cut(0, 1, an3, three, [(0.0, env3.duration)], ref3, env3, cfg)[0] is not None:
+            bad.append("no dip between the last two words, so a removal ending there must be refused")
+
+    # Reaching the edge of a clip takes whatever lies between it and the word. Silence may go;
+    # an intro or an outro the transcript never mentioned may not.
+    cut, _ = planner.range_cut(0, 0, an, all_live, [(0.0, env.duration)], ref, env, cfg)
+    if cut is None or cut.start != 0.0 or cut.end != an[0].cut_ends_at:
+        bad.append(f"silence before the first word should go with it, got {cut}")
+    y = np.concatenate([gap(0.5), tone(0.8), gap(0.6), tone(0.3), gap(0.5), tone(0.3), gap(0.6), tone(0.8), gap(0.5)])
+    y = (y + rng.normal(0, 0.0025, len(y))).astype(np.float32)
+    w = [{"text": "aa", "start": 1.9, "end": 2.2}, {"text": "bb", "start": 2.7, "end": 3.0}]
+    env2 = A.Envelope(y)
+    ref2 = planner.refine_words(w, env2, cfg)
+    an2 = planner.find_anchors(ref2, env2, [], FPS, cfg)
+    if sorted(an2) != [0]:
+        bad.append(f"expected one anchor between the two words, got {sorted(an2)}")
+    both = {0: 0, 1: 0}
+    whole = [(0.0, env2.duration)]
+    if planner.range_cut(0, 0, an2, both, whole, ref2, env2, cfg)[0] is not None:
+        bad.append("removing the first word must not take the unmentioned intro before it")
+    if planner.range_cut(1, 1, an2, both, whole, ref2, env2, cfg)[0] is not None:
+        bad.append("removing the last word must not take the unmentioned outro after it")
+    cut, _ = planner.range_cut(0, 0, an2, both, [(1.6, env2.duration)], ref2, env2, cfg)
+    if cut is None or cut.start != 1.6:
+        bad.append(f"once the intro is off the timeline the first word can reach the edge, got {cut}")
+
+    held = planner.pause_cuts_to_keep([planner.Cut(an[0].silence_start + .05, an[0].silence_end - .05, "pause"),
+                                       planner.Cut(an[1].silence_start + .05, an[1].silence_end - .05, "pause")], an, [1])
+    if len(held) != 1 or held[0].start < an[1].silence_start:
+        bad.append(f"keep_pauses should hold exactly the pause asked for, got {held}")
+    print(f"{'range cuts':30s} {pairs} ranges, {anchors_total} anchors: whole words out, kept words untouched, on the grid"
+          if not bad else f"range cuts FAILED: {bad[:6]}")
+    return bad
+
+
+def check_claude_reply_handling():
+    from autocut import llm
+    bad = []
+    live = set(range(10))
+    got = llm.clean_edit({"summary": "s", "keep_pauses": [3, "x", 3], "removals": [
+        {"first_word": 5, "last_word": 6, "type": "retake", "confidence": "high", "reason": "r"},
+        {"first_word": 6, "last_word": 7, "type": "retake", "confidence": "high", "reason": "overlaps"},
+        {"first_word": 8, "last_word": 2, "type": "retake", "confidence": "high", "reason": "backwards"},
+        {"first_word": 8, "last_word": 99, "type": "retake", "confidence": "high", "reason": "unknown word"},
+        {"first_word": 1, "last_word": 1, "type": "made_up", "confidence": "certain", "reason": "r"},
+    ]}, live)
+    if [(r["first_word"], r["last_word"]) for r in got["removals"]] != [(1, 1), (5, 6)]:
+        bad.append(f"kept the wrong removals: {got['removals']}")
+    if got["dropped"] != 3 or got["keep_pauses"] != [3]:
+        bad.append(f"dropped {got['dropped']}, keep_pauses {got['keep_pauses']}")
+    if got["removals"][0]["type"] != "other" or got["removals"][0]["confidence"] != "low":
+        bad.append("an unknown type or confidence should fall back to the cautious value")
+
+    x, truth = make_clip(2)
+    words = jittered_transcript(truth, 2)
+    cfg = Config()
+    env = A.Envelope(x)
+    ref = planner.refine_words(words, env, cfg)
+    an = planner.find_anchors(ref, env, [], FPS, cfg)
+    piece_of = {i: 0 for i in range(len(words))}
+    text = llm.build_transcript(words, ref, env, an, {}, {}, [], piece_of, [(0.0, env.duration)])
+
+    # Untranscribed speech: only what is still on the timeline, and where it is heard.
+    first = words[0]["start"] - 0.05
+    end0 = (words[3]["start"] + words[3]["end"]) / 2 - 0.001
+    start1 = words[5]["start"]
+    two_pieces = [(first, end0), (start1, env.duration)]
+    live2 = {i: (0 if i < 3 else 1) for i in range(len(words)) if i not in (3, 4)}
+    heard = [(first - 0.2, first - 0.14),                       # before the clip: 0.06
+             (end0 - 0.03, end0 - 0.01),                        # end of the first piece: 0.02
+             (end0 + 0.002, end0 + 0.052),                      # in the part already cut: 0.05
+             (start1 + 0.001, start1 + 0.031),                  # just after word 5: 0.03
+             (env.duration - 0.05, env.duration - 0.01)]        # after the last word: 0.04
+    shown = llm.build_transcript(words, ref, env, an, {}, {}, heard, live2, two_pieces)
+    if "[speech 0.06s]" in shown or "[speech 0.05s]" in shown:
+        bad.append("Claude was told about speech that is not on the timeline")
+    at = lambda pat: re.search(pat, shown).start()
+    if at(r"\[speech 0\.02s\]") > at(r"\[already cut\]"):
+        bad.append("speech at the end of a piece must be read before the cut that follows it")
+    if not at(r"(?<!\d)5:") < at(r"\[speech 0\.03s\]") < at(r"(?<!\d)6:"):
+        bad.append("speech must be placed among the words of its own piece")
+    if not shown.rstrip().endswith("[speech 0.04s]"):
+        bad.append("speech after the last word must not be dropped")
+
+    if not all(f"{i}:" in text for i in range(len(words))):
+        bad.append("the transcript left out a word: Claude is meant to read all of it")
+    if text.count("|") < len(an):
+        bad.append("an anchor is missing from what Claude was shown")
+    if any(f"{words[i]['start']:.2f}" in text for i in range(len(words))):
+        bad.append("Claude was shown a word timestamp; it must only ever choose words")
+    print(f"{'Claude reply handling':30s} junk, overlaps and unknown words refused; every word and anchor shown, no timestamps"
+          if not bad else f"Claude reply handling FAILED: {bad}")
+    return bad
+
+
 if __name__ == "__main__":
     print("clipped = a cut overlaps a real word's acoustic extent by > 5 ms. 40 clips, ~660 words each row.\n")
     print("-- timestamp error sweep (quiet room) --")
@@ -276,5 +467,7 @@ if __name__ == "__main__":
     fails += check_filler_shortening()
     fails += check_no_loud_cut_edges()
     fails += check_stutter_detection()
+    fails += check_range_cuts()
+    fails += check_claude_reply_handling()
     print("\nPASS" if not fails else f"\nFAIL: {fails}")
     sys.exit(1 if fails else 0)

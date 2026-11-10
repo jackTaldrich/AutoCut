@@ -68,7 +68,7 @@ class Envelope:
 
     def __init__(self, audio, sr=SR, hop_ms=10, win_ms=25):
         hop, win = int(sr * hop_ms / 1000), int(sr * win_ms / 1000)
-        self.sr, self.duration = sr, len(audio) / sr
+        self.sr, self.duration, self.audio = sr, len(audio) / sr, audio
         n = 1 + max(0, (len(audio) - win) // hop)
         cs = np.concatenate([[0.0], np.cumsum(audio.astype(np.float64) ** 2)])
         idx = np.arange(n) * hop
@@ -98,6 +98,11 @@ class Envelope:
         """Loudest single moment in [a, b] — catches the transient that mean_db averages away."""
         i, j = self.frame_at(a), self.frame_at(b)
         return float(np.max(self.pk[i:max(j, i) + 1]))
+
+    def sample_peak_db(self, a, b):
+        """Loudest sample in [a, b], for a stretch too short to read off the 25 ms windows."""
+        i, j = max(0, int(a * self.sr)), min(len(self.audio), int(b * self.sr))
+        return float(20 * np.log10(np.abs(self.audio[i:j]).max() + 1e-10)) if j > i else -200.0
 
     def frame_at(self, t):
         return int(min(max(round((t - self.center) / self.hop), 0), len(self.db) - 1))

@@ -12,7 +12,8 @@ pip install faster-whisper anthropic numpy scipy     # no PyTorch needed
 # ffmpeg + ffprobe must be on your PATH (brew install ffmpeg)
 ```
 
-The first run downloads the Whisper model. Set `ANTHROPIC_API_KEY` only if you use `--prompt` / `--smart`.
+The first run downloads the Whisper model. An Anthropic API key is needed only for `--prompt` / `--smart` and the
+panel's AI edit: set `ANTHROPIC_API_KEY`, or put the key in `~/.autocut/anthropic_key`.
 
 ## Use
 
@@ -67,13 +68,16 @@ POST /plan                    {"path": "/abs/file.mp4", "out_dir": "/abs" (optio
                                            "fillers": "um,uh", "soft_fillers": false,
                                            "cut_untranscribed": false, "render": false, "verify": false,
                                            "write_files": true, "clip_start": 12.3, "clip_end": 48.0,
-                                           "fps_override": 29.97}}
+                                           "fps_override": 29.97, "detect_retakes": false,
+                                           "ai_edit": false, "pieces": [[0.0, 61.2], [63.0, 120.5]]}}
                               -> 202 {"id": "..."}
 GET  /jobs/<id>               -> {"status": "queued|running|done|error", "stage", "progress" 0-1,
                                   "message", "result": {...cuts, warnings, files.xml...}, "error"}
 ```
 
-Every call except `/health` needs `Authorization: Bearer <token>`.
+Every call except `/health` needs `Authorization: Bearer <token>`. `ai_edit` adds `result.ai`: Claude's
+proposed removals, each with its own finished cut or the reason it has none, for a person to accept or not.
+`pieces` lists the source ranges still on the timeline, so an already-cut sequence is analysed as it now plays.
 
 ## How it avoids clipping words
 
@@ -143,4 +147,6 @@ the Claude prompt step against the live API (only its reply parsing), `--verify`
   and listed in the report rather than forced.
 - **Variable frame rate video** (most phone footage) can't be cut frame-exactly; the tool warns. Convert to constant frame rate first.
 - Whisper on CPU is slow for `large-v3`; start with `--model small.en`.
-- `--prompt` sends your transcript text to the Anthropic API.
+- `--prompt` and the panel's AI edit send your transcript text to the Anthropic API.
+- **AI edit can only cut where the waveform dips**, even if only for one video frame. A slip the speaker runs straight
+  through ("gain, sorry, chain") is listed for review but has no clean edge, so it stays yours to cut by hand.

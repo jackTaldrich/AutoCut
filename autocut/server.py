@@ -29,9 +29,9 @@ from . import __version__, pipeline
 # decides what it will decode either way — it is a "don't hand the service a .pdf" check.
 MEDIA_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mxf",
              ".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac"}
-MAX_BODY = 64 * 1024
+MAX_BODY = 256 * 1024                   # has to hold the 5000 full-precision `pieces` accepted below
 BOOL_OPTS = {"smart", "soft_fillers", "cut_stutters", "cut_untranscribed", "render", "verify",
-             "retranscribe", "write_files", "detect_retakes"}
+             "retranscribe", "write_files", "detect_retakes", "ai_edit"}
 FLOAT_OPTS = set(pipeline.FLOAT_OPTS)
 CLIP_OPTS = dict(pipeline.CLIP_OPTS, **pipeline.FPS_OPTS)
 
@@ -54,6 +54,12 @@ def load_token(home=None):
 
 class BadRequest(ValueError):
     pass
+
+
+def valid_piece(p):
+    return (isinstance(p, list) and len(p) == 2
+            and all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in p)
+            and 0 <= p[0] < p[1] <= 1e7)
 
 
 def validate_plan(body, allow_words=False):
@@ -113,6 +119,10 @@ def validate_plan(body, allow_words=False):
             if not isinstance(v, str) or len(v) > 300:
                 raise BadRequest("fillers must be a comma-separated string")
             opts[k] = v
+        elif k == "pieces":
+            if not isinstance(v, list) or len(v) > 5000 or not all(valid_piece(p) for p in v):
+                raise BadRequest("pieces must be a list of [start, end] source times")
+            opts[k] = [[float(a), float(b)] for a, b in v]
         elif k == "words" and allow_words:
             opts[k] = v
         else:

@@ -61,6 +61,12 @@ class Config:
     retake_window: float = 12.0  # the restart has to begin within this long of the first attempt
     retake_break: float = 0.30   # silence after the first attempt that reads as breaking off
 
+    # --- AI edit: where a multi-word removal may begin and end --------------
+    # See planner.find_anchors.
+    anchor_voiced: float = 0.05  # audible time that counts as a word being on that side of a silence
+    moment_margin: float = 6.0   # dB over the quiet thresholds a one-frame dip may sit: edge_safety's own limit
+    moment_reach: int = 3        # frames out from the end of a kept word to look for that dip
+
     soft_fillers: bool = False          # "like", "you know", "I mean" when pause-flanked
     cut_untranscribed: bool = False     # cut VAD speech that Whisper never transcribed
     untranscribed_min: float = 0.12

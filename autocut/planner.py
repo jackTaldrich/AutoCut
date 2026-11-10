@@ -179,7 +179,7 @@ def _snap_frame(t, fps, lo, hi, prefer=None):
     return min(side or cands, key=lambda c: abs(c - t))
 
 
-def _kept_side_quiet(env, c, side, dur):
+def _kept_side_quiet(env, c, side, dur, margin=2.0):
     """Is the audio that SURVIVES next to this edge quiet? Starts 15 ms away to skip the
     25 ms analysis window's smear across the edge.
 
@@ -192,7 +192,7 @@ def _kept_side_quiet(env, c, side, dur):
     a, b = max(0.0, a), min(dur, b)
     if b <= a:
         return True
-    return env.mean_db(a, b) <= env.thr + 2.0 and env.peak_db(a, b) <= env.pk_thr + 2.0
+    return env.mean_db(a, b) <= env.thr + margin and env.peak_db(a, b) <= env.pk_thr + margin
 
 
 def _place_removal_edge(env, t, fps, side, lo, hi, dur):
@@ -493,6 +493,183 @@ def untranscribed_spans(words, refined, vad, cfg):
 
 def keep_segments(cuts, duration):
     return complement(merge([(c.start, c.end) for c in cuts]), 0.0, duration)
+
+
+# --------------------------------------------------------------------- anchors
+# Where a removal of several words may begin and end. A sentence is removed whole or not at all, so
+# unlike plan_cuts this never looks inside the range: only its two ends have to be safe.
+@dataclass
+class Anchor:
+    silence_start: float
+    silence_end: float
+    cut_starts_at: float    # where a cut begins if the words AFTER this silence are removed
+    cut_ends_at: float      # where a cut ends if the words BEFORE it are removed
+
+    @property
+    def length(self):
+        return self.silence_end - self.silence_start
+
+
+def _quiet_runs(env, min_len):
+    """[(start, end)] of the stretches that pass the same two-measure test as _kept_side_quiet."""
+    quiet = (env.db <= env.thr + 2.0) & (env.pk <= env.pk_thr + 2.0)
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], quiet.astype(np.int8), [0]])))
+    return [(env.time_of(a), env.time_of(b - 1)) for a, b in zip(edges[::2], edges[1::2])
+            if (b - a) * env.hop >= min_len]
+
+
+def _voiced_time(env, a, b):
+    if b <= a:
+        return 0.0
+    return float(np.count_nonzero(env.db[env.frame_at(a):env.frame_at(b) + 1] > env.thr)) * env.hop
+
+
+def _boundary_of(refined, starts, ends, env, u, v, cfg):
+    """Which gap between words the silence [u, v] belongs to: k means between words k and k+1.
+
+    Whisper butts its word spans together, so on a real talk 569 of 895 silences sat partly or wholly
+    under a word it claimed. Which side of the silence that word is really on is read from where its
+    claimed span is actually loud. None when the audio can't say: loud on both sides is a word with
+    a silence inside it, loud on neither is a word whose position was invented.
+    """
+    claimed = range(int(np.searchsorted(ends, u, "right")), int(np.searchsorted(starts, v, "left")))
+    if not len(claimed):
+        return claimed.start - 1
+    last_before = claimed.start - 1
+    seen_after = False
+    for i in claimed:
+        before = _voiced_time(env, refined[i][0], u) >= cfg.anchor_voiced
+        after = _voiced_time(env, v, refined[i][1]) >= cfg.anchor_voiced
+        if before == after or (before and seen_after):
+            return None
+        if before:
+            last_before = i
+        seen_after = seen_after or after
+    return last_before
+
+
+def _down_for_a_frame(env, c, side, g, cfg):
+    """Is the waveform down for the whole frame on the kept side of c? A cut only lands to within a
+    frame, so one frame is all the room it needs. The second test is edge_safety's own window."""
+    a, b = (c - g, c) if side == "start" else (c, c + g)
+    return (env.sample_peak_db(a, b) <= env.pk_thr + cfg.moment_margin
+            and _kept_side_quiet(env, c, side, env.duration, cfg.moment_margin))
+
+
+def _moment(kept_before, kept_after, env, g, cfg):
+    """(cut_starts_at, cut_ends_at) for a dip between two words, either None if there isn't one.
+
+    Each edge starts from the word being KEPT and only moves away from it, so the search can't land
+    in that word's own trailing sound or in a stop closure inside it, where a quiet frame also exists.
+    It stops `moment_reach` frames out: a dip further on is inside the word being removed, and
+    cutting there would leave the start of that word behind. A dip this short says nothing about
+    which word it belongs to, so the claimed spans have to.
+    """
+    def far_side(first, step, side):
+        # A soft consonant fades below any level test, so stay as far from the kept word as the dip allows.
+        best = None
+        for c in range(first, first + step * cfg.moment_reach, step):
+            if _down_for_a_frame(env, c * g, side, g, cfg):
+                best = c * g
+            elif best is not None:
+                break
+        return best
+
+    return (far_side(int(np.ceil(kept_before[1] / g - 1e-9)), 1, "start"),
+            far_side(int(np.floor(kept_after[0] / g + 1e-9)), -1, "end"))
+
+
+def find_anchors(refined, env, vad, fps, cfg):
+    """{k: Anchor} for every gap between words k and k+1 that a removal can safely begin or end in.
+
+    The silences come from the audio and only then get matched to the transcript (invariant 1). Both
+    edges still go through _place_removal_edge, so invariant 3's gate is the one the planner uses
+    everywhere. Whisper's claim about a kept word is not consulted for the edge, which is safe for
+    the reason tighten_removal is: the edge sits inside verified silence, so nothing audible can
+    land on the wrong side of it (invariant 2 is about spans, and no span here changes).
+
+    Where no real silence exists, a one-frame dip will do (`_moment`). Either edge of those can be
+    None: a dip can be usable from one side and not the other.
+    """
+    if not refined:
+        return {}
+    starts = np.array([s for s, _ in refined])
+    ends = np.maximum.accumulate(np.array([e for _, e in refined]))
+    found = {}
+    # The pads are not optional here either. A soft consonant trails off below the quiet threshold,
+    # so the first part of a "silence" can still be the end of a word: a shorter run, or an edge
+    # placed closer than post_pad, clipped those in 474 of 1623 synthetic gaps.
+    for u, v in _quiet_runs(env, cfg.post_pad + cfg.pre_pad):
+        k = _boundary_of(refined, starts, ends, env, u, v, cfg)
+        # Before the first word or after the last there is nothing to anchor between.
+        if k is None or k < 0 or k >= len(refined) - 1:
+            continue
+        a = _place_removal_edge(env, u + cfg.post_pad, fps, "start", u + cfg.post_pad, v, env.duration)
+        b = _place_removal_edge(env, v - cfg.pre_pad, fps, "end", u, v - cfg.pre_pad, env.duration)
+        if a is None or b is None or overlap_len(a - 0.04, a, vad) > 0.005 or overlap_len(b, b + 0.04, vad) > 0.005:
+            continue
+        if k not in found or v - u > found[k].length:
+            found[k] = Anchor(u, v, a, b)
+    # No VAD test here: it pads every phrase, so it calls all of fluent speech "speech".
+    g = 1.0 / fps if fps else 1.0 / 30.0
+    for k in range(len(refined) - 1):
+        if k not in found:
+            a, b = _moment(refined[k], refined[k + 1], env, g, cfg)
+            if a is not None or b is not None:
+                at = a if a is not None else b
+                found[k] = Anchor(at, at, a, b)
+    return found
+
+
+def _silent_throughout(env, a, b):
+    """Is [a, b] quiet at every moment, by the same two measures as _quiet_runs? Stays 15 ms inside
+    each end for the reason _kept_side_quiet does: the analysis window smears across a boundary."""
+    a, b = a + 0.015, b - 0.015
+    if b <= a:
+        return True
+    i, j = env.frame_at(a), env.frame_at(b) + 1
+    return bool(np.all(env.db[i:j] <= env.thr + 2.0) and np.all(env.pk[i:j] <= env.pk_thr + 2.0))
+
+
+def range_cut(first, last, anchors, piece_of, pieces, refined, env, cfg):
+    """One cut removing words first..last whole, or (None, why).
+
+    All or nothing, because half a removed sentence is worse than the whole mistake left in. So the
+    range is not handed to plan_cuts, which judges each gap separately and could accept one piece
+    and refuse the next.
+
+    `piece_of` maps each word still on the timeline to its index in `pieces`, the source ranges that
+    remain. The edge of a piece is already a cut, so a range reaching it needs no anchor there. But
+    a cut that far also takes everything between that edge and the word, which the transcript says
+    nothing about: an intro, applause, a closing remark Whisper missed. Only silence may go with it.
+    """
+    piece = piece_of.get(first)
+    if piece is None or piece_of.get(last) != piece:
+        return None, "runs across material an earlier pass already cut"
+    lo, hi = pieces[piece]
+
+    def edge(neighbour, gap, attr, piece_edge, a, b):
+        if piece_of.get(neighbour) != piece:
+            return piece_edge if _silent_throughout(env, a, b) else None
+        return getattr(anchors[gap], attr) if gap in anchors else None
+
+    start = edge(first - 1, first - 1, "cut_starts_at", lo, lo, refined[first][0])
+    end = edge(last + 1, last, "cut_ends_at", hi, refined[last][1], hi)
+    if start is None and end is None:
+        return None, "speech runs straight into both ends"
+    if start is None:
+        return None, "speech runs straight into the start"
+    if end is None:
+        return None, "speech runs straight into the end"
+    if end - start < cfg.min_cut:
+        return None, "too short to cut"
+    return Cut(start, end, "llm"), None
+
+
+def pause_cuts_to_keep(cuts, anchors, keep):
+    """The natural-pause cuts that fall in silences Claude asked to leave at full length."""
+    held = [(anchors[k].silence_start, anchors[k].silence_end) for k in keep if k in anchors]
+    return [c for c in cuts if c.kind == "pause" and any(min(c.end, b) > max(c.start, a) for a, b in held)]
 
 
 # -------------------------------------------------------------------- retakes

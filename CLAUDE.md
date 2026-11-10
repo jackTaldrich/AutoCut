@@ -37,7 +37,9 @@ restart Premiere: ExtendScript changes don't reload any other way.
 - `pipeline.py`  the whole job as `run(src, out_dir, options, progress)`; CLI and server both call it
 - `planner.py`   the core: transcript + audio -> safe cuts (read its module docstring first)
 - `audio.py`     ffprobe/ffmpeg, energy envelope, Silero VAD (bundled with faster-whisper, no torch)
-- `transcribe.py`, `llm.py`   Whisper word timestamps; Claude chooses WHICH WORDS to drop (never timestamps)
+- `transcribe.py`, `llm.py`   Whisper word timestamps; Claude chooses WHICH WORDS to drop (never timestamps).
+  The panel's "AI edit" gives Claude the whole talk annotated from the waveform; it can only start or end a
+  removal at a silence or one-frame dip found by `planner.find_anchors`, and `planner.range_cut` removes a range whole or not at all
 - `render.py`, `export.py`    ffmpeg concat render; FCP7 XML (xmeml) + CMX3600 EDL for Premiere
 - `server.py`    stdlib HTTP service, token-authed, localhost only
 - `tests/synth.py`   synthetic speech with soft consonant onsets/tails, fillers, noise, and wrong timestamps
@@ -56,6 +58,8 @@ restart Premiere: ExtendScript changes don't reload any other way.
    beats removing every filler.** For the same reason `cfg.trim_fillers` (`_shorten_filler`, kind
    `filler_trim`) is OFF by default: a filler's span can overrun into the neighbouring word, so a
    cut inside it is not guaranteed to be filler on both sides.
+   AI edit's one-frame moments (`planner._moment`) follow the same rule with a shorter window: the
+   whole frame on the kept side must be down, by sample peak and by edge_safety's own window and limit.
 4. **Cut edges sit on the video frame grid**, or audio/video drift apart over many cuts.
 5. **An instrument that exempts a case cannot be trusted about that case.** `edge_safety` measures
    **every** cut, with no exemptions: if a kind cannot pass, that kind is the problem.
